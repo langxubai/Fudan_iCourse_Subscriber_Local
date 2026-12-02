@@ -31,6 +31,7 @@
     <aside aria-label="课程与课次">
       <div class="section-label"><label for="courses">我的课程</label><span id="course-count"></span></div>
       <select id="courses" disabled><option>加载中…</option></select>
+      <button type="button" id="open-qa" aria-haspopup="dialog" disabled>课程问答</button>
       <div class="section-label lecture-label"><span>课次目录</span><span id="lecture-count"></span></div>
       <nav id="lectures" aria-label="选择课次"></nav>
     </aside>
@@ -45,7 +46,10 @@
         <header class="note-header">
           <div class="note-course" id="course-title"></div>
           <h1 id="lecture-title"></h1>
-          <div class="note-tools"><p id="lecture-byline"></p><a class="export" id="export" download>导出 Markdown <span aria-hidden="true">↓</span></a></div>
+          <div class="note-tools"><p id="lecture-byline"></p><div class="note-actions">
+            <button type="button" id="open-regenerate" aria-haspopup="dialog" disabled>重新生成</button>
+            <a class="export" id="export" download>导出 Markdown <span aria-hidden="true">↓</span></a>
+          </div></div>
         </header>
         <div class="tabs" role="tablist" aria-label="笔记内容">
           <button type="button" role="tab" data-view="summary" id="tab-summary" aria-controls="content" aria-selected="true">课堂摘要</button>
@@ -56,6 +60,36 @@
       </article>
     </main>
   </div>
+  <dialog id="regenerate-dialog" class="settings-dialog" aria-labelledby="regenerate-title">
+    <form id="regenerate-form">
+      <div class="dialog-head"><h2 id="regenerate-title">重新生成课次笔记</h2><button class="close" type="button" data-close="regenerate-dialog" aria-label="关闭重新生成窗口">×</button></div>
+      <p id="regenerate-lecture"></p>
+      <div class="section-label"><label for="regenerate-mode">处理方式</label></div>
+      <select id="regenerate-mode" aria-describedby="regenerate-hint">
+        <option value="summary">仅重新生成摘要</option>
+        <option value="recognize">重新识别录播并生成摘要</option>
+      </select>
+      <p id="regenerate-hint" class="input-hint"></p>
+      <div class="model-choice">
+        <div class="section-label"><label for="regenerate-profile">本次摘要 API</label><button type="button" class="text-button" id="regenerate-settings">管理 API</button></div>
+        <select id="regenerate-profile"></select>
+      </div>
+      <p>任务成功后替换对应内容。处理失败时保留原笔记。</p>
+      <p id="regenerate-message" class="feedback" role="status"></p>
+      <div class="dialog-actions"><button type="button" data-close="regenerate-dialog">取消</button><button type="submit" class="primary" id="regenerate-submit" disabled>开始重新生成</button></div>
+    </form>
+  </dialog>
+  <dialog id="qa-dialog" class="wide-dialog" aria-labelledby="qa-title">
+    <div class="dialog-head"><h2 id="qa-title">课程问答</h2><button type="button" class="close" data-close="qa-dialog" aria-label="关闭课程问答">×</button></div>
+    <p class="qa-scope">从本机已保存的课次中查找课堂转录、PPT 文字和摘要，可跨课次提问。</p>
+    <div class="qa-model"><span id="qa-model"></span><button type="button" class="text-button" id="qa-settings">API 设置</button></div>
+    <div id="qa-turns" aria-label="本次对话" tabindex="0" hidden></div>
+    <form id="qa-form">
+      <label for="qa-question">你的问题</label>
+      <textarea id="qa-question" rows="3" maxlength="2000" required></textarea>
+      <div class="dialog-actions"><span id="qa-status" role="status"></span><button type="submit" class="primary" id="qa-send" disabled>提问</button></div>
+    </form>
+  </dialog>
   <dialog id="subscription-dialog" aria-labelledby="dialog-title">
     <form id="subscriptions">
       <div class="dialog-head"><h2 id="dialog-title">管理订阅</h2><button class="close" id="close-dialog" type="button" aria-label="关闭">×</button></div>

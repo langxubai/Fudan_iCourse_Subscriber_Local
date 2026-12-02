@@ -7,11 +7,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import traceback
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +56,16 @@ def current_plan(store: LocalStore, env: dict | None = None) -> dict:
 def idle() -> dict:
     return dict(running=False, phase="idle", operation=None, message="尚未检查新课次", started_at=None,
                 finished_at=None, progress=None, plan_id=None, pending_count=0, provider_label="")
+
+
+def _refresh_plan_counts(state: dict, store: LocalStore, env: dict | None = None) -> None:
+    # The pending queue is a separate UI control. Editing subscriptions or a
+    # broken plan file should never leave an unrelated regeneration marked busy.
+    try:
+        plan = current_plan(store, env)
+        state.update(plan_id=plan["plan_id"], pending_count=len(plan["lectures"]))
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        state.update(plan_id=None, pending_count=0)
 
 
 class SyncBusy(Exception):
@@ -122,9 +133,8 @@ def status(store: LocalStore) -> dict:
         saved = json.loads(path.read_text(encoding="utf-8"))
         state = {**idle(), **saved}
         if state["running"]:
-            plan = current_plan(store)
+            _refresh_plan_counts(state, store)
             state.update(running=False, phase="error", finished_at=now(),
-                         plan_id=plan["plan_id"], pending_count=len(plan["lectures"]),
                          message="上次任务中断，已保存的笔记仍可阅读。")
             save_json(path, state)
         return state
@@ -148,37 +158,74 @@ def _selection(body: dict, plan: dict) -> list[tuple[str, str]]:
     return list(dict.fromkeys(pairs))
 
 
-def start_sync(store: LocalStore, *, background: bool, selection: dict | None = None):
-    """No selection means discovery only, including for unattended scheduled runs."""
+def _regeneration_target(store: LocalStore, body: dict) -> dict:
+    if not isinstance(body, dict) or body.get("mode") not in ("summary", "recognize"):
+        raise ValueError("请选择只重新生成摘要，或重新识别录播并生成摘要。")
+    ids = (body.get("course_id"), body.get("sub_id"))
+    if not all(isinstance(value, str) and value.strip() for value in ids):
+        raise ValueError("请选择要重新生成的课程和课次。")
+    with closing(store.connect()) as conn:
+        row = conn.execute("""
+            SELECT l.course_id, l.sub_id, c.title AS course_title, l.sub_title
+            FROM lectures l JOIN courses c USING(course_id)
+            WHERE l.course_id=? AND l.sub_id=?
+        """, ids).fetchone()
+    if row is None:
+        raise ValueError("在所选课程中找不到这个课次。")
+    return {**row, "completed": 0, "total": 1, "stage": "prepare", "detail": "正在准备课次材料"}
+
+
+def start_sync(store: LocalStore, *, background: bool, selection: dict | None = None,
+               regeneration: dict | None = None):
+    """Run discovery, a confirmed discovery selection, or one existing lecture."""
     from src.runtime.config import MODEL_PROVIDERS
 
     with _lock(store) as lock:
+        if regeneration is not None and selection is not None:
+            raise ValueError("请单独提交重新生成或解析所选课次。")
         env = read_environment()
-        ids = store.subscriptions(env)
         path = store.data / "sync-status.json"
         state = {**idle(), "started_at": now()}
-        if not ids and selection is None:
-            save_json(store.data / "sync-plan.json", empty_plan())
-            state.update(phase="finished", finished_at=now(), message="尚未订阅课程，本次无需检查。")
-            save_json(path, state)
-            return None, state
-
-        missing = [key for key in ("StuId", "UISPsw") if not env.get(key)]
-        if missing:
-            raise ValueError("请在项目的 .env 中填写" + "、".join(missing) + "，保存后重试。")
         selected_model = {}
         pairs = []
-        if selection is None:
-            state.update(phase="discovering", operation="discover", message="正在检查订阅课程的录播…")
+        if regeneration is not None:
+            target = _regeneration_target(store, regeneration)
+            pairs = [(target["course_id"], target["sub_id"])]
+            state.update(phase="processing", operation="regenerate", mode=regeneration["mode"],
+                         message="正在准备重新生成…", progress=target)
+            # Keep an existing selection available in the UI. Regeneration is
+            # scoped to one local lecture, independently of pending subscriptions.
+            _refresh_plan_counts(state, store, env)
         else:
-            plan = current_plan(store, env)
-            pairs = _selection(selection, plan)
-            provider_id = selection.get("provider_id")
+            ids = store.subscriptions(env)
+            env["COURSE_IDS"] = ",".join(ids)
+            if not ids and selection is None:
+                save_json(store.data / "sync-plan.json", empty_plan())
+                state.update(phase="finished", finished_at=now(), message="尚未订阅课程，本次无需检查。")
+                save_json(path, state)
+                return None, state
+            if selection is None:
+                state.update(phase="discovering", operation="discover", message="正在检查订阅课程的录播…")
+            else:
+                plan = current_plan(store, env)
+                pairs = _selection(selection, plan)
+                state.update(phase="processing", operation="process", message="正在准备所选课次…",
+                             plan_id=plan["plan_id"], pending_count=len(plan["lectures"]))
+
+        if state.get("mode") == "summary":
+            for key in ("StuId", "UISPsw", "UIS_TOTP_SECRET"):
+                env.pop(key, None)
+        else:
+            missing = [key for key in ("StuId", "UISPsw") if not env.get(key)]
+            if missing:
+                raise ValueError("请在项目的 .env 中填写" + "、".join(missing) + "，保存后重试。")
+        model_request = regeneration if regeneration is not None else selection
+        if model_request is not None:
+            provider_id = model_request.get("provider_id")
             if not isinstance(provider_id, str) or not provider_id:
-                raise ValueError("请为本次解析选择 API 和模型。")
+                raise ValueError("请为本次任务选择 API 和模型。")
             selected_model, label = LocalProviders(store).resolve(env, provider_id)
-            state.update(phase="processing", operation="process", message="正在准备所选课次…", plan_id=plan["plan_id"],
-                         pending_count=len(plan["lectures"]), provider_label=label)
+            state["provider_label"] = label
 
         scratch = store.db.with_name("." + store.db.name + ".audio")
         for abandoned in scratch.glob("run-*"):
@@ -188,19 +235,18 @@ def start_sync(store: LocalStore, *, background: bool, selection: dict | None = 
         for key in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", *(p["api_key_env"] for p in MODEL_PROVIDERS)):
             env.pop(key, None)
         env.update(selected_model)
-        env.update(COURSE_IDS=",".join(ids), DATA_DIR=str(store.data), DB_PATH=str(store.db),
-                   ICOURSE_SCRATCH_DIR=str(scratch))
+        env.update(DATA_DIR=str(store.data), DB_PATH=str(store.db), ICOURSE_SCRATCH_DIR=str(scratch))
         interpreter = ROOT / ".venv/bin/python"
         if not interpreter.is_file():
             interpreter = Path(sys.executable)
         state.update(running=True)
-        if selection is None:
+        if state["operation"] == "discover":
             previous = current_plan(store, env)
             if previous["plan_id"]:
                 previous["plan_id"] = uuid4().hex
                 save_json(store.data / "sync-plan.json", previous)
                 state.update(plan_id=previous["plan_id"], pending_count=len(previous["lectures"]))
-        else:
+        elif state["operation"] == "process":
             # Consume this confirmation even if a provider fails quickly. Retrying
             # a POST must never charge twice; a human retry gets the latest plan.
             plan["plan_id"] = uuid4().hex
@@ -223,22 +269,33 @@ def start_sync(store: LocalStore, *, background: bool, selection: dict | None = 
         return process, state
 
 
-def worker() -> int:
-    from main import discover_local, run
+@contextmanager
+def _audio_workspace():
     from src.runtime import config
 
+    scratch = Path(os.environ["ICOURSE_SCRATCH_DIR"])
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=scratch) as audio_dir:
+        config.AUDIO_DIR = audio_dir
+        yield
+
+
+def worker() -> int:
     job = json.load(sys.stdin)
     state = job["state"]
     store = LocalStore(os.environ)
     path = store.data / "sync-status.json"
 
     def progress(event):
-        state["progress"] = event
+        state["progress"] = {**(state.get("progress") or {}), **event}
         save_json(path, state)
 
     code = 0
     try:
         if state["phase"] == "discovering":
+            from main import discover_local
+            from src.runtime import config
+
             results = discover_local(on_progress=progress)
             plan = {**results, "plan_id": uuid4().hex, "created_at": now()}
             if state["pending_count"] and len(results["failed_courses"]) == len(config.COURSE_IDS):
@@ -253,11 +310,26 @@ def worker() -> int:
                 state["message"] = f"找到 {count} 个待解析课次，另有 {errors} 门课程检查失败。"
                 if not count:
                     state["phase"] = "error"
+        elif state["operation"] == "regenerate":
+            from src.pipeline.regenerate import RegenerationError, run_regeneration
+
+            course_id, sub_id = job["pairs"][0]
+            mode = state["mode"]
+            try:
+                with _audio_workspace() if mode == "recognize" else nullcontext():
+                    code = run_regeneration(store, course_id, sub_id, mode, on_progress=progress,
+                                            provider_label=state["provider_label"])
+                message = "重新生成失败，旧笔记仍可阅读。" if code else "已重新生成并保存课次笔记。"
+            except RegenerationError as exc:
+                code = 1
+                message = str(exc)
+            state.update(phase="error" if code else "finished", message=message)
+            if not code:
+                state["progress"].update(completed=1, stage="done", detail=message)
         else:
-            scratch = Path(os.environ["ICOURSE_SCRATCH_DIR"])
-            scratch.mkdir(mode=0o700, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="run-", dir=scratch) as audio_dir:
-                config.AUDIO_DIR = audio_dir
+            from main import run
+
+            with _audio_workspace():
                 code = run(local=True, selection=[tuple(p) for p in job["pairs"]], on_progress=progress)
             state.update(phase="error" if code else "finished",
                          message="部分课次未能解析，可重新选择重试。" if code else "所选课次解析完毕。")
@@ -272,8 +344,10 @@ def worker() -> int:
             message = "检查失败，可以重试或查看上次检查留下的待选课次。"
         state.update(phase="error", message=message)
     finally:
+        if state["operation"] == "regenerate" and code:
+            state["progress"].update(completed=0, stage="failed", detail=state["message"])
         if state.get("plan_id"):
-            state["pending_count"] = len(current_plan(store, os.environ)["lectures"])
+            _refresh_plan_counts(state, store, os.environ)
         state.update(running=False, finished_at=now())
         save_json(path, state)
     return code

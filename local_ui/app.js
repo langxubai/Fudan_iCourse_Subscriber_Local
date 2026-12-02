@@ -21,6 +21,7 @@ let statusRevision = 0;
 let syncing = false;
 let polling = false;
 let subscriptionVersion = 0;
+let regenerateTarget = null;
 
 async function request(path, body) {
   const options = {cache: "no-store"};
@@ -68,14 +69,17 @@ function showLectureList(lectures) {
 }
 
 async function showCourse(id, keepSelection) {
+  if (id !== selectedCourse && el("qa-dialog").open) el("qa-dialog").close();
   selectedCourse = id;
   const course = courses.find(c => String(c.course_id) === id);
   const lectures = course?.lectures || [];
+  el("open-qa").disabled = !course;
   if (!keepSelection || !lectures.some(l => String(l.sub_id) === selectedLecture)) {
     const first = lectures.find(l => l.has_summary) || lectures[0];
     selectedLecture = first ? String(first.sub_id) : "";
   }
   el("courses").value = id;
+  closeRegenerationIfChanged();
   showLectureList(lectures);
   if (selectedLecture) {
     await loadLecture(selectedLecture);
@@ -105,6 +109,7 @@ async function loadLibrary() {
 }
 
 async function loadLecture(id) {
+  closeRegenerationIfChanged();
   const version = ++detailVersion;
   if (String(detail?.sub_id) !== id) placeholder("正在读取课次…");
   try {
@@ -113,7 +118,8 @@ async function loadLecture(id) {
     detail = data;
     el("course-title").textContent = detail.course_title || "课程 " + detail.course_id;
     el("lecture-title").textContent = detail.sub_title || "课次 " + id;
-    el("lecture-byline").textContent = [detail.teacher, detail.date].filter(Boolean).join(" · ");
+    el("lecture-byline").textContent = [detail.teacher, detail.date,
+      detail.summary_model && "摘要模型 " + detail.summary_model].filter(Boolean).join(" · ");
     el("export").href = "/api/lectures/" + encodeURIComponent(id) + "/markdown";
     el("export").download = "iCourse-" + id + ".md";
     el("placeholder").hidden = true;
@@ -241,7 +247,11 @@ function showView(next) {
   } else {
     panel.append(node("p", {summary: "本节课暂无摘要。", transcript: "本节课暂无转录。", pages: "本节课暂无 PPT 识别结果。"}[view], "subtle"));
   }
-  if (view !== "transcript" && window.renderMathInElement) {
+  if (view !== "transcript") renderMath(panel);
+}
+
+function renderMath(panel) {
+  if (window.renderMathInElement) {
     window.renderMathInElement(panel, {
       delimiters: [
         {left: "$$", right: "$$", display: true},
@@ -319,6 +329,159 @@ el("edit-subs").onclick = openSubscriptions;
 el("cancel").onclick = el("close-dialog").onclick = () => el("subscription-dialog").close();
 el("courses").onchange = e => showCourse(e.target.value, false);
 
+const qaSessions = new Map();
+let qaProfileRevision = 0;
+let qaProfileLoading = false;
+let qaProfileError = "";
+
+function updateQAForm() {
+  const session = qaSessions.get(selectedCourse);
+  if (!session || !el("qa-dialog").open) return;
+  const active = providers.find(p => p.id === providerId);
+  el("qa-model").textContent = qaProfileLoading ? "正在读取摘要 API…" :
+    qaProfileError || (active ? "摘要 API · " + profileLabel(active) : "请先在 API 设置中选择摘要模型。");
+  el("qa-question").disabled = session.pending;
+  el("qa-settings").disabled = qaProfileLoading;
+  el("qa-send").disabled = session.pending || qaProfileLoading || !!qaProfileError || !active || !session.draft.trim();
+  el("qa-status").textContent = session.pending ? "正在检索本课程材料并生成回答…" : session.error;
+}
+
+function qaTurn(turn) {
+  const section = node("section", null, "qa-turn");
+  const answer = node("div", null, "prose qa-answer");
+  answer.append(markdown(turn.answer));
+  renderMath(answer);
+  section.append(node("h3", turn.question), answer);
+
+  if (turn.sources.length) {
+    const sources = node("details", null, "qa-sources");
+    sources.append(node("summary", "本轮参考材料（" + turn.sources.length + "）"));
+    const byId = new Map();
+    for (const source of turn.sources) {
+      const details = node("details");
+      const kind = {summary: "课堂摘要", transcript: "全文转录", pages: "PPT 文字"}[source.kind];
+      const page = source.page_num == null ? "" : " · 第 " + source.page_num + " 页";
+      const title = source.sub_title || "课次 " + source.sub_id;
+      const date = source.date && !title.includes(source.date) ? " · " + source.date : "";
+      const label = "[" + source.id + "] " + title + date + " · " + kind + page;
+      const summary = node("summary", label);
+      details.append(summary, node("p", source.text, "plaintext"));
+      sources.append(details);
+      byId.set(String(source.id), summary);
+    }
+    // Keep formulas and code literal, and link only references present in this turn.
+    const walker = document.createTreeWalker(answer, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) {
+      if (!walker.currentNode.parentElement.closest("code,pre,.formula,.math-block,.katex")) nodes.push(walker.currentNode);
+    }
+    for (const textNode of nodes) {
+      const text = textNode.textContent;
+      let start = 0;
+      const fragment = document.createDocumentFragment();
+      for (const match of text.matchAll(/\[(\d+)\]/g)) {
+        const target = byId.get(match[1]);
+        if (!target) continue;
+        const button = node("button", match[0], "qa-citation");
+        button.type = "button";
+        button.title = target.textContent;
+        button.setAttribute("aria-label", "查看材料 " + target.textContent);
+        button.onclick = () => {
+          sources.open = target.parentElement.open = true;
+          target.focus();
+          target.scrollIntoView({block: "nearest"});
+        };
+        fragment.append(text.slice(start, match.index), button);
+        start = match.index + match[0].length;
+      }
+      if (start) {
+        fragment.append(text.slice(start));
+        textNode.replaceWith(fragment);
+      }
+    }
+    section.append(sources);
+  }
+  const coverage = turn.complete ? "已使用 " + turn.lecture_count + " 节课的全部缓存文字" :
+    "从 " + turn.lecture_count + " 节已缓存的课次中选取了相关片段";
+  section.append(node("p", turn.provider_label + " · " + coverage, "qa-meta"));
+  return section;
+}
+
+function showQATurns(session, appendLatest = false) {
+  const list = el("qa-turns");
+  list.hidden = !session.turns.length;
+  if (appendLatest) list.append(qaTurn(session.turns.at(-1)));
+  else list.replaceChildren(...session.turns.map(qaTurn));
+  const last = list.lastElementChild;
+  if (last) list.scrollTop += last.getBoundingClientRect().top - list.getBoundingClientRect().top;
+}
+
+async function refreshQAProvider() {
+  const revision = ++qaProfileRevision;
+  qaProfileLoading = true;
+  qaProfileError = "";
+  updateQAForm();
+  try {
+    const data = await request("providers");
+    if (revision === qaProfileRevision && el("qa-dialog").open) applyProviders(data);
+  } catch (err) {
+    if (revision === qaProfileRevision) qaProfileError = err.message;
+  } finally {
+    if (revision === qaProfileRevision) {
+      qaProfileLoading = false;
+      updateQAForm();
+    }
+  }
+}
+
+el("open-qa").onclick = () => {
+  const course = courses.find(c => String(c.course_id) === selectedCourse);
+  if (!course) return;
+  if (!qaSessions.has(selectedCourse)) qaSessions.set(selectedCourse, {turns: [], draft: "", error: "", pending: false});
+  const session = qaSessions.get(selectedCourse);
+  el("qa-title").textContent = (course.title || "课程 " + selectedCourse) + " · 课程问答";
+  el("qa-question").value = session.draft;
+  el("qa-dialog").showModal();
+  showQATurns(session);
+  refreshQAProvider();
+  if (!session.pending) el("qa-question").focus();
+};
+el("qa-settings").onclick = openProfiles;
+el("qa-question").oninput = e => {
+  const session = qaSessions.get(selectedCourse);
+  session.draft = e.target.value;
+  session.error = "";
+  updateQAForm();
+};
+el("qa-form").onsubmit = async e => {
+  e.preventDefault();
+  if (el("qa-send").disabled) return;
+  const courseId = selectedCourse;
+  const session = qaSessions.get(courseId);
+  const question = session.draft.trim();
+  const history = session.turns.slice(-3).map(turn => ({
+    question: Array.from(turn.question).slice(0, 2000).join(""),
+    answer: Array.from(turn.answer).slice(0, 3000).join(""),
+  }));
+  session.pending = true;
+  session.error = "";
+  updateQAForm();
+  try {
+    const reply = await request("course-qa", {course_id: courseId, provider_id: providerId, question, history});
+    session.turns.push({...reply, question});
+    session.draft = "";
+    if (selectedCourse === courseId && el("qa-dialog").open) {
+      showQATurns(session, true);
+      el("qa-question").value = "";
+    }
+  } catch (err) {
+    session.error = err.message;
+  } finally {
+    session.pending = false;
+    if (selectedCourse === courseId) updateQAForm();
+  }
+};
+
 const stages = {login: "登录 iCourse", discover: "检查课程", prepare: "准备资料", transcribe: "语音转录", ocr: "识别 PPT", summarize: "生成摘要", done: "完成", failed: "处理失败"};
 let plan = null;
 let selected = new Set();
@@ -329,12 +492,94 @@ let providerId = "";
 let providerBusy = false;
 let profileRevision = 0;
 
+function closeRegenerationIfChanged() {
+  if (regenerateTarget && el("regenerate-dialog").open &&
+      (regenerateTarget.course_id !== selectedCourse || regenerateTarget.sub_id !== selectedLecture)) {
+    el("regenerate-dialog").close();
+  }
+}
+
+function updateRegeneration() {
+  if (!regenerateTarget || !el("regenerate-dialog").open) return;
+  const locked = syncing || Boolean(lastStatus?.running);
+  const mode = el("regenerate-mode");
+  const profile = el("regenerate-profile");
+  mode.disabled = locked;
+  profile.disabled = locked || regenerateTarget.loading || !providers.length;
+  el("regenerate-settings").disabled = locked || regenerateTarget.loading;
+  el("regenerate-submit").disabled = locked || regenerateTarget.loading || !profile.value;
+  const hint = mode.value === "summary" ? "使用本机已有的转录和 PPT 文字，直接生成新摘要。" :
+    "登录 iCourse，在本机重新转录语音、识别 PPT，再用所选 API 生成摘要。";
+  el("regenerate-hint").textContent = (regenerateTarget.hasMaterial ? "" : "本节尚无可用的转录或 PPT 文字。") + hint;
+}
+
+el("open-regenerate").onclick = async () => {
+  if (syncing || lastStatus?.running || !detail ||
+      String(detail.course_id) !== selectedCourse || String(detail.sub_id) !== selectedLecture) return;
+  const hasMaterial = Boolean(detail.transcript?.trim() ||
+    detail.pages?.some(page => page.ocr_status === "done" && page.text?.trim()));
+  const target = {course_id: selectedCourse, sub_id: selectedLecture, hasMaterial, loading: true};
+  regenerateTarget = target;
+  const dialog = el("regenerate-dialog");
+  const mode = el("regenerate-mode");
+  mode.querySelector('option[value="summary"]').disabled = !hasMaterial;
+  mode.value = hasMaterial ? "summary" : "recognize";
+  el("regenerate-lecture").textContent = [detail.course_title || "课程 " + selectedCourse,
+    detail.sub_title || "课次 " + selectedLecture].join(" · ");
+  el("regenerate-message").textContent = "";
+  el("regenerate-profile").replaceChildren(new Option("正在读取配置…", ""));
+  dialog.showModal();
+  updateRegeneration();
+  try {
+    const data = await request("providers");
+    if (target === regenerateTarget && dialog.open) applyProviders(data);
+  } catch (err) {
+    if (target === regenerateTarget && dialog.open) {
+      el("regenerate-profile").replaceChildren(new Option("未取得 API 配置", ""));
+      el("regenerate-message").textContent = err.message;
+    }
+  } finally {
+    target.loading = false;
+    updateRegeneration();
+  }
+};
+el("regenerate-mode").onchange = el("regenerate-profile").onchange = updateRegeneration;
+el("regenerate-settings").onclick = openProfiles;
+el("regenerate-form").onsubmit = async event => {
+  event.preventDefault();
+  const target = regenerateTarget;
+  if (!target || el("regenerate-submit").disabled ||
+      target.course_id !== selectedCourse || target.sub_id !== selectedLecture) return;
+  const body = {course_id: target.course_id, sub_id: target.sub_id,
+    mode: el("regenerate-mode").value, provider_id: el("regenerate-profile").value};
+  const dialog = el("regenerate-dialog");
+  statusRevision++;
+  statusNotice = "";
+  syncing = true;
+  renderStatus(lastStatus || {running: false});
+  el("regenerate-message").textContent = "正在提交任务…";
+  try {
+    const status = await request("regenerate", body);
+    syncing = false;
+    if (target === regenerateTarget && dialog.open) dialog.close();
+    acceptStatus(status);
+  } catch (err) {
+    syncing = false;
+    if (target === regenerateTarget && dialog.open) el("regenerate-message").textContent = err.message;
+    else statusNotice = err.message;
+    renderStatus(lastStatus || {running: false});
+    pollStatus();
+  }
+};
+
 function renderStatus(status) {
   const time = status.finished_at && new Date(status.finished_at);
   const when = time && !Number.isNaN(time.getTime()) ? time.toLocaleString("zh-CN", {hour12: false}) : "";
   const fallback = status.running ? "正在执行任务…" : "本地服务已就绪";
   el("status").textContent = statusNotice || [status.message || fallback, status.running ? "" : when].filter(Boolean).join(" · ");
   el("sync").disabled = status.running || syncing;
+  el("open-regenerate").disabled = status.running || syncing;
+  updateRegeneration();
   el("sync").textContent = status.phase === "discovering" ? "检查中…" : "检查新课次";
   el("open-pending").hidden = !status.plan_id;
   el("open-pending").disabled = status.running || syncing;
@@ -343,11 +588,17 @@ function renderStatus(status) {
 
   const p = status.progress || {};
   const discovery = status.operation === "discover" || status.phase === "discovering" || p.stage === "discover";
+  const regeneration = status.operation === "regenerate";
   const showProgress = status.running || Boolean(status.progress && ["finished", "error"].includes(status.phase));
   el("job").hidden = !showProgress;
   if (showProgress) {
-    el("job-title").textContent = status.running ? (discovery ? "正在检查订阅课程" : "正在解析所选课次") :
-      (status.phase === "error" ? "任务已结束" : discovery ? "课程检查已结束" : "解析已结束");
+    if (regeneration) {
+      el("job-title").textContent = status.running ? "正在重新生成课次笔记" :
+        status.phase === "error" ? "重新生成失败" : "重新生成完成";
+    } else {
+      el("job-title").textContent = status.running ? (discovery ? "正在检查订阅课程" : "正在解析所选课次") :
+        (status.phase === "error" ? "任务已结束" : discovery ? "课程检查已结束" : "解析已结束");
+    }
     const total = Number(p.total) || 0;
     const count = Number(p.completed) || 0;
     const meter = el("job-progress");
@@ -359,7 +610,8 @@ function renderStatus(status) {
     const parts = [p.course_title || (p.course_id && "课程 " + p.course_id), p.sub_title || (p.sub_id && "课次 " + p.sub_id),
       stages[p.stage] || p.stage, p.detail, discovery ? "" : status.provider_label];
     el("job-detail").textContent = [...new Set(parts.filter(Boolean))].join(" · ");
-    el("job-read").hidden = status.running || !courses.some(c => c.lectures.some(l => l.has_summary));
+    el("job-read").hidden = status.running || !courses.some(c => c.lectures.some(l =>
+      l.has_summary && (!regeneration || String(l.sub_id) === String(p.sub_id))));
   }
   syncSelection();
 }
@@ -564,13 +816,23 @@ const presets = [
 ];
 el("profile-preset").replaceChildren(...presets.map((p,i) => new Option(p.name, String(i))));
 const profileLabel = p => p.name + " · " + p.model;
+function fillProviderChoices(list, selectedId) {
+  list.replaceChildren(...providers.map(p => new Option(profileLabel(p), p.id)));
+  if (!selectedId) list.prepend(new Option(providers.length ? "选择要使用的摘要 API" : "尚未配置摘要 API", ""));
+  list.value = selectedId;
+}
+
 function applyProviders(data) {
+  const previousDefault = providerId;
   providers = data.providers;
   providerId = providers.some(p => p.id === data.selected_id) ? data.selected_id : "";
-  const list = el("parse-profile");
-  list.replaceChildren(...providers.map(p => new Option(profileLabel(p), p.id)));
-  if (!providerId) list.prepend(new Option(providers.length ? "选择要使用的摘要 API" : "尚未配置摘要 API", ""));
-  list.value = providerId;
+  fillProviderChoices(el("parse-profile"), providerId);
+  if (el("regenerate-dialog").open) {
+    const list = el("regenerate-profile");
+    const oneOff = list.value !== previousDefault && providers.some(p => p.id === list.value);
+    fillProviderChoices(list, oneOff ? list.value : providerId);
+    updateRegeneration();
+  }
   const active = providers.find(p => p.id === providerId);
   el("parse-model-hint").textContent = active ? active.base_url : providers.length ? "请选择本次解析使用的 API 和模型。" : "先在「管理 API」中保存一个配置，再提交解析。";
   syncSelection();
@@ -697,8 +959,12 @@ for (const button of document.querySelectorAll("[data-close]")) {
 el("profiles-dialog").addEventListener("close", () => {
   el("profile-key").value = "";
   profileRevision++;
+  if (el("qa-dialog").open) refreshQAProvider();
 });
 el("pending-dialog").addEventListener("close", () => { planRevision++; selected.clear(); });
+el("regenerate-dialog").addEventListener("close", () => {
+  if (!el("regenerate-dialog").open) regenerateTarget = null;
+});
 loadLibrary().then(() => { if (lastStatus) renderStatus(lastStatus); });
 pollStatus();
 window.setInterval(pollStatus, 1800);

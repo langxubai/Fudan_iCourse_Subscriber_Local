@@ -54,7 +54,7 @@ class PrefetchCache:
         # sub_id -> {"items": list[dict]|None, "futures": dict[int, Future]}
         self._cache: dict[str, dict] = {}
 
-    def schedule(self, client, course_id: str, sub_id: str):
+    def schedule(self, client, course_id: str, sub_id: str, *, strict_list=False):
         sub_id = str(sub_id)
         with self._lock:
             if sub_id in self._cache:
@@ -64,6 +64,9 @@ class PrefetchCache:
         try:
             ppt_items = client.get_ppt_list(course_id, sub_id)
         except Exception as e:
+            if strict_list:
+                self.discard(sub_id)
+                raise
             if self._reporter:
                 self._reporter.ppt_list_failed(type(e).__name__, str(e))
             ppt_items = []

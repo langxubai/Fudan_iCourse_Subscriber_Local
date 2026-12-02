@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
 
 from src.runtime.local_providers import LocalProviders
+from src.runtime.local_qa import CourseModelError, ask_course
 from src.runtime.local_store import ROOT, LocalStore, lecture_markdown, read_environment
 from src.runtime.local_sync import SyncBusy, current_plan, start_sync, status, worker
 
@@ -66,6 +67,8 @@ class LocalHandler(BaseHTTPRequestHandler):
             pass
         except SyncBusy as exc:
             self.reply(409, {"error": str(exc)})
+        except CourseModelError as exc:
+            self.reply(502, {"error": str(exc)})
         except (ValueError, UnicodeError) as exc:
             self.reply(400, {"error": str(exc)})
         except Exception:
@@ -102,7 +105,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.reply(200, asset.read_bytes(), mime)
 
     def post_route(self, path):
-        if path not in ("/api/subscriptions", "/api/sync", "/api/discover", "/api/process",
+        if path not in ("/api/subscriptions", "/api/sync", "/api/discover", "/api/process", "/api/regenerate", "/api/course-qa",
                         "/api/providers", "/api/providers/select", "/api/providers/delete"):
             self.reply(404, {"error": "操作不存在。"})
             return
@@ -116,7 +119,9 @@ class LocalHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(size))
         if not isinstance(body, dict):
             raise ValueError("请求应为 JSON 对象。")
-        if path == "/api/subscriptions":
+        if path == "/api/course-qa":
+            self.reply(200, ask_course(self.store, read_environment(strict=False), body))
+        elif path == "/api/subscriptions":
             self.reply(200, self.store.save_subscriptions(body.get("course_ids")))
         elif path.startswith("/api/providers"):
             providers = LocalProviders(self.store)
@@ -130,7 +135,8 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.reply(200, result)
         else:
             process, state = start_sync(self.store, background=True,
-                                        selection=body if path == "/api/process" else None)
+                                        selection=body if path == "/api/process" else None,
+                                        regeneration=body if path == "/api/regenerate" else None)
             if process:
                 threading.Thread(target=process.wait, daemon=True).start()
             self.reply(202 if process else 200, state)

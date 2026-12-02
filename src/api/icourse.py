@@ -436,7 +436,7 @@ class ICourseClient:
 
         return data.get("data", {})
 
-    def get_sub_info(self, course_id: str, sub_id: str) -> dict:
+    def get_sub_info(self, course_id: str, sub_id: str, *, require_open: bool = False) -> dict:
         """Get lecture info including video URLs and timestamp.
 
         Returns the data payload from the API.
@@ -459,12 +459,27 @@ class ICourseClient:
         data = resp.json()
         payload = data.get("data") or {}
 
-        if data.get("code") != 0 and not payload:
+        if data.get("code") != 0 and (require_open or not payload):
             raise RuntimeError(
                 f"API error for sub-info {sub_id}: {data.get('msg')}"
             )
 
         return payload
+
+    def get_published_video_url(self, course_id: str, sub_id: str) -> str | None:
+        """Return a playback offered to the current user by a successful lecture response."""
+        info = self.get_sub_info(course_id, sub_id, require_open=True)
+        videos = info.get("video_list") or {}
+        playback = info.get("playurl") or {}
+        urls = []
+        if isinstance(videos, dict):
+            urls.extend(item.get("preview_url") for item in videos.values() if isinstance(item, dict))
+        if isinstance(playback, dict):
+            urls.extend(url for key, url in playback.items() if key != "now")
+        for url in urls:
+            if isinstance(url, str) and urlparse(url).path.lower().endswith(".mp4"):
+                return self.sign_video_url(url, now=info.get("now"))
+        return None
 
     def get_video_url(self, course_id: str, sub_id: str) -> str | None:
         """Get a signed MP4 video URL for a specific lecture.

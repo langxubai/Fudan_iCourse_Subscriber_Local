@@ -76,58 +76,16 @@ def _resource_meter(bound: str = "") -> str:
 #     trained to handle code-switching and biases toward emitting non-empty
 #     output even for filler sounds.
 #   • FireRed inserts ``<sil>`` between recognized chunks.
-#   • Both backends transcribe occasional bilingual filler English ("Yeah",
-#     "OK", "well") from bilingual classroom speech that adds nothing.
-#
-# What we do NOT touch: real technical English (CNN, FCN, YOLO, RGB, VGG…).
-# The English filter is a fixed whitelist of fillers, so tech terms survive
-# verbatim.  This is by design — anything subject-specific lives at the
-# prompt / LLM layer, not here.
-#
-# Module-level compiled patterns so we don't recompile per call.
+#   • Standalone English hesitation sounds can be dropped while keeping the
+#     words, spacing and punctuation of spoken English sentences.
 
 # Japanese hiragana + katakana + half-width katakana
 _JP_NOISE_RE = re.compile(r"[぀-ゟ゠-ヿｦ-ﾟ]+")
 # Korean: precomposed hangul syllables + jamo blocks
 _KR_NOISE_RE = re.compile(r"[가-힯ᄀ-ᇿ㄰-㆏]+")
-# English + Chinese filler / interjection words.  Word-bounded where
-# possible so tech terms ("CNN", "RNN") are never touched.
-#
-#   [\s.。,，;；!！?？]*  — leading punctuation / whitespace (greedy)
-#   \b(…)\b                 — filler word (word-bounded for ASCII)
-#   [\s.。,，;；!！?？、。]+ — trailing punctuation sequence (at least 1)
-#
-# All three are removed together so we don't leave orphan punctuation
-# behind.  For Chinese fillers that can't be word-bounded, we require
-# at least ONE punctuation neighbour.
-#
-# CJK interjections — ONLY pure onomatopoeia / filler sounds, NOT sentence
-# particles ("吗""呢""吧""嘛""呀" are meaningful and must stay).
-_CN_FILLER_WORDS = r"嗯|呃|啊+|哦+|哈+|呵+|唉|哎|哟|嗨|喔+|噢+|啧|嘶|啧|唔+"
-_EN_FILLER_WORDS = (
-    r"yeah|yep|yup|ok|okay|uh+|um+|hmm+|ohh*|huh+|hey+|"
-    r"you know|i mean|"
-    r"the|it|its|that|this|these|those|"
-    r"of|to|for|a|an|be|was|were|do|does|did|"
-    r"just|only|very|really|actually"
-)
-# Pattern: filler word surrounded by punctuation on either side.
-# Requires AT LEAST ONE punctuation neighbour (leading or trailing) so
-# we don't touch fillers embedded in real content.  The entire match
-# (optional leading punct + filler + mandatory trailing punct) is
-# removed, so no orphan punctuation remains.
-_FILLER_PUNCT_RE = re.compile(
-    r"(?:"
-    r"[\s.。,，;；!！?？、。]+"
-    r"\b(?:" + _EN_FILLER_WORDS + r")\b"
-    r"[\s.。,，;；!！?？、。]*"
-    r"|"
-    r"[\s.。,，;；!！?？、。]*"
-    r"\b(?:" + _EN_FILLER_WORDS + r")\b"
-    r"[\s.。,，;；!！?？、。]+"
-    r")",
-    re.IGNORECASE,
-)
+_EN_HESITATION_RE = re.compile(r"uh+|um+|hmm+|ohh*|huh+", re.IGNORECASE)
+# Keep meaningful Chinese sentence particles such as 吗, 呢 and 吧.
+_CN_FILLER_WORDS = r"嗯|呃|啊+|哦+|哈+|呵+|唉|哎|哟|嗨|喔+|噢+|啧|嘶|唔+"
 _CN_FILLER_PUNCT_RE = re.compile(
     r"(?:"
     r"[\s.。,，;；!！?？、。]+"
@@ -146,10 +104,7 @@ _CN_FILLER_PUNCT_RE = re.compile(
 _BRACKET_TOK_RE = re.compile(r"<\|?[^<>]*\|?>")
 # Collapse the leftover whitespace (incl. ideographic full-width space U+3000)
 _WS_COLLAPSE_RE = re.compile(r"[ \t　]+")
-# After deletions, runs of dangling punctuation + whitespace pile up (e.g.
-# "P. Yeah. Yeah。" → "P. . 。" — the periods are orphans left by the
-# removed fillers).  Collapse 2+ adjacent punctuation/space chars to a
-# single full-width period so the LLM still sees ONE sentence break.
+# Normalize dangling separators in Chinese-only speech.
 _ORPHAN_PUNCT_RE = re.compile(r"[\s.。,，;；!！?？]{2,}")
 # Trim leading/trailing punctuation+whitespace on each segment — the inter-
 # segment join in ``_consume_pcm_stream`` already inserts a space, so any
@@ -159,12 +114,12 @@ _EDGE_PUNCT = " \t　.。,，;；!！?？"
 
 def _postprocess_segment(text: str) -> str:
     """Strip cross-backend ASR noise from one recognized segment."""
-    text = _BRACKET_TOK_RE.sub("", text)
-    # Japanese / Korean kana — always noise in Chinese lectures
+    text = _BRACKET_TOK_RE.sub(" ", text).strip()
     text = _JP_NOISE_RE.sub("", text)
     text = _KR_NOISE_RE.sub("", text)
-    # Filler words with punctuation neighbours — remove word + punct together
-    text = _FILLER_PUNCT_RE.sub("", text)
+    if re.search(r"[A-Za-z]", text):
+        text = _WS_COLLAPSE_RE.sub(" ", _CN_FILLER_PUNCT_RE.sub(" ", text)).strip()
+        return "" if _EN_HESITATION_RE.fullmatch(text.strip(_EDGE_PUNCT)) else text
     text = _CN_FILLER_PUNCT_RE.sub("", text)
     # Clean up what's left
     text = _ORPHAN_PUNCT_RE.sub("。", text)
@@ -207,6 +162,11 @@ class Transcriber:
         self._last_transcript = ""           # text from last transcription
         self._last_segments: list[dict] = []
         self._media_duration: Optional[float] = None
+
+    @property
+    def audio_duration(self) -> float:
+        """Seconds of audio decoded on the most recent transcription."""
+        return self._last_duration
 
     # ── Model lifecycle ─────────────────────────────────────────────────
 
@@ -693,12 +653,19 @@ class Transcriber:
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
+        def finished_stderr():
+            # Called after stdout EOF. FFmpeg may still be exiting, and the
+            # drain thread may still hold its final "no audio stream" message.
+            proc.wait(timeout=10)
+            stderr_thread.join(timeout=5)
+            return b"".join(stderr_chunks)
+
         try:
             transcript, segments = self._consume_pcm_stream(
                 read_fn=lambda n: proc.stdout.read(n),
                 is_eof_fn=lambda: True,  # pipe: empty read == EOF
-                stderr_provider=lambda: b"".join(stderr_chunks),
-                return_code_fn=lambda: proc.returncode,
+                stderr_provider=finished_stderr,
+                return_code_fn=proc.poll,
                 timeout=timeout,
                 wait_on_empty_sec=0,
                 label="pipe",
@@ -708,6 +675,8 @@ class Transcriber:
                 proc.kill()
             proc.wait()
             stderr_thread.join(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
 
         # Both URL/pipe modes enforce the 90 % completeness check
         self._check_completeness(transcript, segments)

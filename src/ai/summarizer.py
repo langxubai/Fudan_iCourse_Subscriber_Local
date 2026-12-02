@@ -67,6 +67,17 @@ SYSTEM_PROMPT= r"""你是一个专业的课程助教。你的任务是根据用�
    - 同时，需要注意的是，由于该平台以屏幕截图的方式记录ppt，因此，尽管我们提供的ocr版本已经尽最大努力进行了清洗，你收到的ppt仍然可能有无关网页、导航栏、桌面或系统页面等无关噪音。这些噪音不应被用于课程内容的总结。
    - 输出仍按之前的格式要求，不要保留时间戳标签，只把这些信息当作上下文辅助理解，不用说哪些来自转写哪些来自ppt，自然地合并录音转写和ppt中的知识，生成高质量笔记。"""
 
+def chat_text(client: OpenAI, model: str, messages: list[dict]) -> tuple[str, object]:
+    """Read a nonempty text completion from a compatible course model."""
+    response = client.chat.completions.create(model=model, messages=messages, timeout=180)
+    if not response.choices:
+        raise ValueError("API returned empty choices — likely content filter or quota exceeded")
+    result = response.choices[0].message.content
+    if not isinstance(result, str) or not result.strip():
+        raise ValueError("API returned no answer text")
+    return result, getattr(response, "usage", None)
+
+
 class Summarizer:
     """Course lecture summarizer with multi-provider fallback.
 
@@ -92,32 +103,21 @@ class Summarizer:
     def _call_llm(self, client: OpenAI, model: str,
                   title: str, content: str) -> str:
         t0 = time.time()
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    # 注意：这里的 1:7 与 system prompt 中声称的 1:8 不一致是有意为之
-                    # （给模型一个略偏长的信号修正其实际输出偏短的倾向），勿"修复"。
-                    "content": f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为{len(content) // 7}字，请开始总结：\n\n{content}",
-                },
-            ],
-            # temperature=0.3,
-            timeout=180,
-        )
-        if not response.choices:
-            raise ValueError("API returned empty choices — likely content filter or quota exceeded")
-        result = response.choices[0].message.content
-        if not isinstance(result, str) or not result.strip():
-            raise ValueError("API returned no summary text")
+        result, usage = chat_text(client, model, [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                # 注意：这里的 1:7 与 system prompt 中声称的 1:8 不一致是有意为之
+                # （给模型一个略偏长的信号修正其实际输出偏短的倾向），勿"修复"。
+                "content": f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为{len(content) // 7}字，请开始总结：\n\n{content}",
+            },
+        ])
         elapsed = time.time() - t0
         # Token usage helps explain run cost — every provider's billing is
         # token-based, and rate-limit decisions key off prompt size much
         # more than character count.  Some providers (OpenAI-compatible)
         # leave usage None on streaming or error paths, so fall back to a
         # plain "no usage" line so the summary still prints.
-        usage = getattr(response, "usage", None)
         if usage is not None:
             print(
                 f"[Summarizer] Done ({model}): "

@@ -11,6 +11,8 @@ data/*
 *.wav
 tests/*
 !tests/test_local_workflow.py
+!tests/test_course_qa.py
+!tests/test_regeneration.py
 temp/
 # ASR models (downloaded at runtime)
 sherpa-onnx-sense-voice-*/

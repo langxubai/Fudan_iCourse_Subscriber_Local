@@ -49,6 +49,8 @@ article { max-width: 53rem; margin: auto; }
 .note-header h1, .placeholder h1, dialog h2 { font-family: var(--serif); overflow-wrap: anywhere; }
 .note-header h1 { font-size: clamp(1.85rem, 3.7vw, 3.1rem); line-height: 1.36; margin: .65rem 0 1rem; }
 .note-tools { justify-content: space-between; flex-wrap: wrap; }
+.note-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .85rem; }
+#regenerate-lecture { color: var(--ink); overflow-wrap: anywhere; }
 .note-tools p, .export { font-size: .82rem; color: var(--muted); margin: 0; }
 .export { text-decoration: none; color: var(--accent); padding: .15rem 0; }
 .export:hover { text-decoration: underline; }
@@ -120,6 +122,27 @@ progress::-webkit-progress-value { border-radius: inherit; background: var(--acc
 .text-button { border: 0; color: var(--accent); background: transparent; }
 .wide-dialog { width: min(94vw, 43rem); }
 .settings-dialog { width: min(94vw, 32rem); }
+#open-qa { margin-top: .65rem; color: var(--accent); }
+#qa-dialog { width: min(94vw, 49rem); }
+#qa-dialog .dialog-head { margin-bottom: .45rem; }
+.qa-scope { margin: 0; }
+.qa-model { display: flex; gap: .45rem; align-items: baseline; flex-wrap: wrap; color: var(--muted); font-size: .82rem; }
+#qa-turns { margin: 1rem 0; padding: 0 .65rem .3rem 0; max-height: 43vh; overflow: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); }
+.qa-turn { padding: .8rem 0; overflow-wrap: anywhere; }
+.qa-turn + .qa-turn { border-top: 1px solid var(--line); }
+.qa-turn h3 { margin: 0; font: 650 1rem/1.6 system-ui, sans-serif; white-space: pre-wrap; }
+.qa-answer { margin: .6rem 0; }
+.qa-answer p { font: inherit; color: inherit; }
+.qa-citation { padding: 0 .15em; color: var(--accent); background: var(--tint); border: 0; font: inherit; }
+.qa-sources { margin: .7rem 0 .25rem; }
+.qa-sources summary { cursor: pointer; font-size: .85rem; color: var(--accent); }
+.qa-sources details + details { margin-top: .2rem; }
+.qa-sources .plaintext { margin: .35rem 0 .65rem; padding-left: .65rem; border-left: 2px solid var(--line); }
+.qa-meta { margin: .35rem 0 0; font-size: .76rem; }
+#qa-form { margin-top: 1rem; }
+#qa-form label { display: block; font-size: .85rem; margin-bottom: .3rem; }
+#qa-status { flex: 1; overflow-wrap: anywhere; font-size: .82rem; color: var(--muted); }
+#qa-send { flex: none; }
 dialog { max-height: 92vh; max-height: 92dvh; overflow-y: auto; }
 .wide-dialog .dialog-head, .settings-dialog .dialog-head { margin-bottom: 1rem; }
 .selection-tools { flex-wrap: wrap; padding: .45rem 0; }
